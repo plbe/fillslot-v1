@@ -1,0 +1,5 @@
+Alembic migrations for FillSlot live in `alembic/versions`.
+
+Run migrations from `backend/`:
+- `alembic upgrade head`
+- `alembic downgrade -1`

@@ -1,0 +1,20 @@
+# Node
+frontend/node_modules/
+frontend/.next/
+frontend/test-results/
+
+# Python
+backend/.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+backend/.pytest_cache/
+
+# Env
+.env
+backend/.env
+frontend/.env.local
+
+# OS
+.DS_Store
+.vercel

@@ -1,0 +1,400 @@
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  pull_request:
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: fillslot
+          POSTGRES_USER: fillslot
+          POSTGRES_PASSWORD: fillslot
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U fillslot -d fillslot"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+    env:
+      DATABASE_URL: postgresql+psycopg://fillslot:fillslot@localhost:5432/fillslot
+      TEST_DATABASE_URL: postgresql+psycopg://fillslot:fillslot@localhost:5432/fillslot
+      REDIS_URL: redis://localhost:6379/0
+      CELERY_TASK_ALWAYS_EAGER: "true"
+      SECRET_KEY: ci-secret
+      AUTH_COOKIE_SECURE: "false"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install backend dependencies
+        run: |
+          cd backend
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+      - name: Run migrations
+        run: |
+          cd backend
+          alembic upgrade head
+      - name: Run tests
+        run: |
+          cd backend
+          pytest -q --junitxml=/tmp/backend-pytest.xml
+      - name: Upload backend test report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend-pytest-report
+          path: /tmp/backend-pytest.xml
+
+  frontend:
+    runs-on: ubuntu-latest
+    needs: [backend]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install frontend dependencies
+        run: |
+          cd frontend
+          npm install
+      - name: Lint frontend
+        run: |
+          cd frontend
+          npm run lint
+      - name: Build frontend
+        run: |
+          cd frontend
+          npm run build | tee /tmp/frontend-build.log
+      - name: Upload frontend build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: frontend-build-log
+          path: /tmp/frontend-build.log
+
+  security-audit:
+    runs-on: ubuntu-latest
+    needs: [backend, frontend]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install backend dependencies for audit
+        run: |
+          python -m pip install --upgrade pip
+          pip install pip-audit
+      - name: Install frontend dependencies for audit
+        run: |
+          cd frontend
+          npm install
+      - name: Run pip audit
+        run: |
+          pip-audit -r backend/requirements.txt --format=json --output /tmp/pip-audit.json || true
+      - name: Run npm audit (high/critical)
+        run: |
+          cd frontend
+          npm audit --audit-level=high --json > /tmp/npm-audit.json || true
+      - name: Enforce audit gate
+        run: |
+          python - <<'PY'
+          import json
+          import pathlib
+          import re
+          import sys
+
+          allowlist_file = pathlib.Path(".github/security-audit-allowlist.txt")
+          allowlist = set()
+          if allowlist_file.exists():
+              for raw in allowlist_file.read_text(encoding="utf-8").splitlines():
+                  value = raw.strip()
+                  if value and not value.startswith("#"):
+                      allowlist.add(value.lower())
+
+          def is_allowlisted(*keys: str) -> bool:
+              return any(key.lower() in allowlist for key in keys if key)
+
+          pip_report = pathlib.Path("/tmp/pip-audit.json")
+          npm_report = pathlib.Path("/tmp/npm-audit.json")
+
+          pip_issues = []
+          if pip_report.exists():
+              raw_data = json.loads(pip_report.read_text(encoding="utf-8") or "[]")
+              if isinstance(raw_data, dict):
+                  dependencies = raw_data.get("dependencies", [])
+              elif isinstance(raw_data, list):
+                  dependencies = raw_data
+              else:
+                  dependencies = []
+              for dep in dependencies:
+                  if not isinstance(dep, dict):
+                      continue
+                  package_name = str(dep.get("name", "")).lower()
+                  package_allow_key = f"pip:{package_name}" if package_name else ""
+                  for vuln in dep.get("vulns", []):
+                      vuln_id = str(vuln.get("id", "")).lower()
+                      alias_keys: list[str] = []
+                      aliases = vuln.get("aliases", [])
+                      if isinstance(aliases, list):
+                          alias_keys = [str(alias).lower() for alias in aliases if str(alias).strip()]
+                      if is_allowlisted(package_allow_key, vuln_id, f"pip:{vuln_id}", *alias_keys, *[f"pip:{alias}" for alias in alias_keys]):
+                          continue
+                      if vuln_id:
+                          pip_issues.append(f"pip:{vuln_id}")
+                      elif package_allow_key:
+                          pip_issues.append(package_allow_key)
+                      else:
+                          pip_issues.append("pip:unknown")
+
+          npm_issues = []
+          if npm_report.exists():
+              try:
+                  data = json.loads(npm_report.read_text(encoding="utf-8") or "{}")
+              except Exception:
+                  data = {}
+              vulnerabilities = data.get("vulnerabilities", {}) if isinstance(data, dict) else {}
+              for name, payload in vulnerabilities.items():
+                  package_key = f"npm:{str(name).lower()}"
+                  severity = str(payload.get("severity", "")).lower()
+                  if severity not in {"high", "critical"}:
+                      continue
+                  if package_key in allowlist:
+                      continue
+                  via = payload.get("via", [])
+                  advisory_ids = set()
+                  if isinstance(via, list):
+                      for item in via:
+                          if isinstance(item, dict):
+                              source = item.get("source")
+                              if source:
+                                  advisory_ids.add(f"npm:{str(source).lower()}")
+                              url = item.get("url")
+                              if isinstance(url, str):
+                                  match = re.search(r"(GHSA-[a-z0-9\\-]+|CVE-\\d{4}-\\d+)", url, re.IGNORECASE)
+                                  if match:
+                                      advisory_ids.add(f"npm:{match.group(1).lower()}")
+                  unresolved = {package_key}
+                  if advisory_ids:
+                      unresolved = advisory_ids
+                  remaining = {item for item in unresolved if item not in allowlist}
+                  if remaining:
+                      npm_issues.extend(sorted(remaining))
+
+          if pip_issues or npm_issues:
+              print("Security audit failed.")
+              if pip_issues:
+                  print("Unallowlisted pip advisories:", sorted(set(pip_issues)))
+              if npm_issues:
+                  print("Unallowlisted npm advisories:", sorted(set(npm_issues)))
+              sys.exit(1)
+
+          print("Security audit passed (or advisories allowlisted).")
+          PY
+      - name: Upload security audit reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: security-audit-reports
+          path: |
+            /tmp/pip-audit.json
+            /tmp/npm-audit.json
+
+  e2e:
+    runs-on: ubuntu-latest
+    needs: [backend, frontend, security-audit]
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: fillslot
+          POSTGRES_USER: fillslot
+          POSTGRES_PASSWORD: fillslot
+        ports:
+          - 5432:5432
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+    env:
+      DATABASE_URL: postgresql+psycopg://fillslot:fillslot@localhost:5432/fillslot
+      TEST_DATABASE_URL: postgresql+psycopg://fillslot:fillslot@localhost:5432/fillslot
+      REDIS_URL: redis://localhost:6379/0
+      CELERY_TASK_ALWAYS_EAGER: "true"
+      SECRET_KEY: ci-secret
+      AUTH_COOKIE_SECURE: "false"
+      ALLOWED_ORIGINS: http://127.0.0.1:3000,http://localhost:3000
+      API_PROXY_TARGET: http://127.0.0.1:8000
+      NEXT_PUBLIC_API_BASE_URL: ""
+      PLAYWRIGHT_BASE_URL: http://127.0.0.1:3000
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install backend dependencies
+        run: |
+          cd backend
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+      - name: Prepare backend data
+        run: |
+          cd backend
+          alembic upgrade head
+          python -m app.seed
+      - name: Export RSVP tokens for Playwright
+        run: |
+          RSVP_TOKENS=$(cd backend && PYTHONPATH=. python - <<'PY'
+          from sqlalchemy import select
+          from app.core.database import SessionLocal
+          from app.models.reminder import Reminder
+
+          db = SessionLocal()
+          try:
+              tokens = list(db.scalars(select(Reminder.token).order_by(Reminder.created_at.desc()).limit(2)).all())
+          finally:
+              db.close()
+
+          confirm = tokens[0] if len(tokens) > 0 else ""
+          cancel = tokens[1] if len(tokens) > 1 else confirm
+          print(f"{confirm}|{cancel}")
+          PY
+          )
+
+          CONFIRM_TOKEN="${RSVP_TOKENS%%|*}"
+          CANCEL_TOKEN="${RSVP_TOKENS#*|}"
+          if [ -z "$CONFIRM_TOKEN" ]; then
+            echo "No reminder tokens found for RSVP Playwright checks."
+            exit 1
+          fi
+          echo "PLAYWRIGHT_RSVP_CONFIRM_TOKEN=$CONFIRM_TOKEN" >> "$GITHUB_ENV"
+          echo "PLAYWRIGHT_RSVP_CANCEL_TOKEN=$CANCEL_TOKEN" >> "$GITHUB_ENV"
+      - name: Start backend
+        run: |
+          cd backend
+          nohup uvicorn app.main:app --host 127.0.0.1 --port 8000 > /tmp/backend.log 2>&1 &
+      - name: Install frontend dependencies
+        run: |
+          cd frontend
+          npm install
+      - name: Install Playwright browser
+        run: |
+          cd frontend
+          npx playwright install --with-deps chromium
+      - name: Start frontend
+        run: |
+          cd frontend
+          nohup npm run dev -- --hostname 127.0.0.1 --port 3000 > /tmp/frontend.log 2>&1 &
+      - name: Wait for services
+        run: |
+          for i in {1..60}; do
+            curl -fsS http://127.0.0.1:8000/ready && break
+            sleep 2
+          done
+          for i in {1..60}; do
+            curl -fsS http://127.0.0.1:3000/login && break
+            sleep 2
+          done
+      - name: Run Playwright smoke tests
+        run: |
+          cd frontend
+          npm run test:e2e -- --reporter=line,html
+      - name: Upload Playwright report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report
+          path: |
+            frontend/playwright-report
+            frontend/test-results
+      - name: Upload runtime logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-runtime-logs
+          path: |
+            /tmp/backend.log
+            /tmp/frontend.log
+
+  deploy-staging:
+    runs-on: ubuntu-latest
+    needs: [backend, frontend, security-audit, e2e]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    environment: staging
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Validate staging deploy secrets
+        run: |
+          test -n "${{ secrets.RAILWAY_API_DEPLOY_HOOK_STAGING }}"
+          test -n "${{ secrets.RAILWAY_WORKER_DEPLOY_HOOK_STAGING }}"
+          test -n "${{ secrets.RAILWAY_BEAT_DEPLOY_HOOK_STAGING }}"
+          test -n "${{ secrets.VERCEL_TOKEN }}"
+          test -n "${{ secrets.VERCEL_ORG_ID }}"
+          test -n "${{ secrets.VERCEL_PROJECT_ID_STAGING }}"
+      - name: Trigger Railway staging deploys
+        run: |
+          curl -fsS -X POST "${{ secrets.RAILWAY_API_DEPLOY_HOOK_STAGING }}"
+          curl -fsS -X POST "${{ secrets.RAILWAY_WORKER_DEPLOY_HOOK_STAGING }}"
+          curl -fsS -X POST "${{ secrets.RAILWAY_BEAT_DEPLOY_HOOK_STAGING }}"
+      - name: Deploy Vercel staging via CLI
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID_STAGING }}
+        run: |
+          cd frontend
+          npx vercel deploy --yes --prod --token "$VERCEL_TOKEN"
+
+  deploy-prod:
+    runs-on: ubuntu-latest
+    needs: [backend, frontend, security-audit, e2e]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Validate production deploy secrets
+        run: |
+          test -n "${{ secrets.RAILWAY_API_DEPLOY_HOOK_PROD }}"
+          test -n "${{ secrets.RAILWAY_WORKER_DEPLOY_HOOK_PROD }}"
+          test -n "${{ secrets.RAILWAY_BEAT_DEPLOY_HOOK_PROD }}"
+          test -n "${{ secrets.VERCEL_TOKEN }}"
+          test -n "${{ secrets.VERCEL_ORG_ID }}"
+          test -n "${{ secrets.VERCEL_PROJECT_ID_PROD }}"
+      - name: Trigger Railway production deploys
+        run: |
+          curl -fsS -X POST "${{ secrets.RAILWAY_API_DEPLOY_HOOK_PROD }}"
+          curl -fsS -X POST "${{ secrets.RAILWAY_WORKER_DEPLOY_HOOK_PROD }}"
+          curl -fsS -X POST "${{ secrets.RAILWAY_BEAT_DEPLOY_HOOK_PROD }}"
+      - name: Deploy Vercel production via CLI
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID_PROD }}
+        run: |
+          cd frontend
+          npx vercel deploy --yes --prod --token "$VERCEL_TOKEN"

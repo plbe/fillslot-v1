@@ -1,0 +1,57 @@
+name: Pilot-Anfrage
+description: Interesse an einem FillSlot-Pilot fuer eine Praxis melden
+title: "[Pilot] <Praxisname>"
+labels:
+  - pilot
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Danke fuer dein Interesse an FillSlot.
+        Bitte teile ein paar Eckdaten, damit ich mich gezielt melden kann.
+  - type: input
+    id: praxisname
+    attributes:
+      label: Praxisname
+      placeholder: Beispielpraxis MVZ
+    validations:
+      required: true
+  - type: input
+    id: kontaktperson
+    attributes:
+      label: Kontaktperson
+      placeholder: Vorname Nachname
+    validations:
+      required: true
+  - type: input
+    id: email
+    attributes:
+      label: E-Mail
+      placeholder: name@praxis.de
+    validations:
+      required: true
+  - type: dropdown
+    id: standorte
+    attributes:
+      label: Anzahl Standorte
+      options:
+        - 1
+        - 2-3
+        - 4+
+    validations:
+      required: true
+  - type: textarea
+    id: situation
+    attributes:
+      label: Aktueller Ablauf bei Ausfaellen
+      description: Wie geht ihr heute mit kurzfristig freien Terminen um?
+      placeholder: Kurz beschreiben...
+    validations:
+      required: true
+  - type: textarea
+    id: ziele
+    attributes:
+      label: Ziel fuer den Pilot
+      placeholder: Was soll in 4-6 Wochen messbar besser sein?
+    validations:
+      required: true

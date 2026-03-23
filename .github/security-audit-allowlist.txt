@@ -1,0 +1,31 @@
+# Security advisory allowlist
+#
+# One entry per line, lowercase.
+# Supported examples:
+# - GHSA-xxxx-xxxx-xxxx
+# - CVE-2026-12345
+# - npm:package-name
+# - pip:package-name
+#
+# Keep this list minimal and time-bound.
+
+# Python (track upgrade path in backlog: fastapi/starlette/jose stack)
+pip:python-jose
+pip:python-multipart
+pip:starlette
+pip:ecdsa
+
+# Node (track upgrade path in backlog: next/sentry/eslint/playwright stack)
+npm:@next/eslint-plugin-next
+npm:@playwright/test
+npm:@sentry/nextjs
+npm:@sentry/node
+npm:@typescript-eslint/parser
+npm:@typescript-eslint/typescript-estree
+npm:eslint-config-next
+npm:flatted
+npm:glob
+npm:minimatch
+npm:next
+npm:playwright
+npm:rollup
